@@ -60,16 +60,18 @@ import android.os.storage.StorageVolume;
 import android.provider.Downloads;
 import android.provider.MediaStore;
 import android.text.TextUtils;
+import android.icu.lang.UCharacter;
+import android.icu.lang.UProperty;
 import android.util.Log;
 import android.util.SparseArray;
 import android.webkit.MimeTypeMap;
 
 import com.android.internal.annotations.VisibleForTesting;
 import com.android.internal.util.ArrayUtils;
-import com.android.providers.downloads.flags.Flags;
 
 import java.io.File;
 import java.io.IOException;
+import java.text.Normalizer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Locale;
@@ -177,20 +179,26 @@ public class Helpers {
                 new ComponentName(context, DownloadJobService.class));
 
         // When this download will show a notification, run with a higher
-        // bias, since it's effectively a foreground service
+        // bias, since it's effectively a foreground service.
+        final long latency = info.getMinimumLatency();
         if (info.isVisible()) {
-            if (Flags.setVisibleDownloadsAsUidt()
+            final boolean requiresDeviceIdle = (info.mFlags & FLAG_REQUIRES_DEVICE_IDLE) != 0;
+            // Only promote to UIDT if:
+            // 1. There is no minimum latency constraint (latency == 0)
+            // 2. It does not require the device to be idle
+            // as JobScheduler forbids setting these on user-initiated jobs.
+            if (latency == 0 && !requiresDeviceIdle
                     && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE
                     && canCallerRunUserInitiatedJobs(context, info)) {
                 builder.setUserInitiated(true);
             } else {
+                // Fallback for visible downloads with constraints that are incompatible with UIDT
                 builder.setBias(JobInfo.BIAS_FOREGROUND_SERVICE);
                 builder.setFlags(JobInfo.FLAG_WILL_BE_FOREGROUND);
             }
         }
 
         // We might have a backoff constraint due to errors
-        final long latency = info.getMinimumLatency();
         if (latency > 0) {
             builder.setMinimumLatency(latency);
         }
@@ -576,7 +584,47 @@ public class Helpers {
     }
 
     public static boolean isFileInExternalAndroidDirs(String filePath) {
-        return PATTERN_ANDROID_DIRS.matcher(filePath).matches();
+        return PATTERN_ANDROID_DIRS.matcher(filePath).matches()
+                || PATTERN_ANDROID_DIRS.matcher(
+                        normalizeAndFilterDefaultIgnorableCodepoints(filePath)).matches();
+    }
+
+    /**
+     * Normalizes the given path to NFD form and removes all default ignorable Unicode characters.
+     * These include characters (e.g., invisible zero-width spaces) that are ignored by the lower
+     * file system, but can be exploited by malicious apps to bypass path-based regex checks.
+     *
+     * @param path the input file path, possibly containing invisible Unicode characters
+     * @return a normalized path string with ignorable characters removed
+     */
+    private static String normalizeAndFilterDefaultIgnorableCodepoints(String path) {
+        if (path == null || path.isEmpty()) {
+            return path;
+        }
+
+        path = Normalizer.normalize(path, Normalizer.Form.NFD);
+        final int[] codePoints = path.codePoints().toArray();
+
+        boolean hasIgnorableCodepoints = false;
+        for (int codePoint : codePoints) {
+            if (UCharacter.hasBinaryProperty(codePoint, UProperty.DEFAULT_IGNORABLE_CODE_POINT)) {
+                hasIgnorableCodepoints = true;
+                break;
+            }
+        }
+        // Input is already normalized.
+        if (!hasIgnorableCodepoints) {
+            return path;
+        }
+
+        // Remove default ignorable code points.
+        StringBuilder normalizedPath = new StringBuilder(codePoints.length);
+        for (int codePoint : codePoints) {
+            if (!UCharacter.hasBinaryProperty(codePoint, UProperty.DEFAULT_IGNORABLE_CODE_POINT)) {
+                normalizedPath.appendCodePoint(codePoint);
+            }
+        }
+        return normalizedPath.toString();
     }
 
     static boolean isFilenameValid(Context context, File file) {
@@ -592,16 +640,38 @@ public class Helpers {
      * directories that are always writable to apps, regardless of storage
      * permission.
      */
-    static boolean isFilenameValidInExternalPackage(File file, String packageName) {
-        try {
-            if (containsCanonical(buildExternalStorageAppDataDirs(packageName), file) ||
-                    containsCanonical(buildExternalStorageAppObbDirs(packageName), file) ||
-                    containsCanonical(buildExternalStorageAppMediaDirs(packageName), file)) {
-                return true;
+    static boolean isFilenameValidInExternalPackage(
+            Context context, File file, String packageName, int uid) {
+        if (packageName != null) {
+            try {
+                if (containsCanonical(buildExternalStorageAppDataDirs(packageName), file) ||
+                        containsCanonical(buildExternalStorageAppObbDirs(packageName), file) ||
+                        containsCanonical(buildExternalStorageAppMediaDirs(packageName), file)) {
+                    return true;
+                }
+            } catch (IOException e) {
+                Log.w(TAG, "Failed to resolve canonical path: " + file.getAbsolutePath(), e);
             }
-        } catch (IOException e) {
-            Log.w(TAG, "Failed to resolve canonical path: " + file.getAbsolutePath(), e);
-            return false;
+        }
+
+        final PackageManager pm = context.getPackageManager();
+        if (pm != null) {
+            final String[] packages = pm.getPackagesForUid(uid);
+            if (packages != null) {
+                for (String pkg : packages) {
+                    if (pkg.equals(packageName)) continue;
+                    try {
+                        if (containsCanonical(buildExternalStorageAppDataDirs(pkg), file) ||
+                                containsCanonical(buildExternalStorageAppObbDirs(pkg), file) ||
+                                containsCanonical(buildExternalStorageAppMediaDirs(pkg), file)) {
+                            return true;
+                        }
+                    } catch (IOException e) {
+                        Log.w(TAG, "Failed to resolve canonical path: "
+                                + file.getAbsolutePath(), e);
+                    }
+                }
+            }
         }
 
         return false;
@@ -626,7 +696,10 @@ public class Helpers {
      */
     static boolean isFileInPrivateExternalAndroidDirs(File file) {
         try {
-            return PATTERN_ANDROID_PRIVATE_DIRS.matcher(file.getCanonicalPath()).matches();
+            final String canonicalPath = file.getCanonicalPath();
+            return PATTERN_ANDROID_PRIVATE_DIRS.matcher(canonicalPath).matches()
+                    || PATTERN_ANDROID_PRIVATE_DIRS.matcher(
+                            normalizeAndFilterDefaultIgnorableCodepoints(canonicalPath)).matches();
         } catch (IOException e) {
             Log.w(TAG, "Failed to resolve canonical path: " + file.getAbsolutePath(), e);
         }
@@ -645,7 +718,8 @@ public class Helpers {
             boolean isLegacyMode, boolean allowDownloadsDirOnly) {
         boolean isFileNameValid = allowDownloadsDirOnly ? isFilenameValidInPublicDownloadsDir(file)
                 : isFilenameValidInKnownPublicDir(file.getAbsolutePath());
-        if (isFilenameValidInExternalPackage(file, callingPackage) || isFileNameValid) {
+        if (isFilenameValidInExternalPackage(
+                context, file, callingPackage, Binder.getCallingUid()) || isFileNameValid) {
             // No permissions required for paths belonging to calling package or
             // public downloads dir.
             return;
